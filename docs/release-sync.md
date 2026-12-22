@@ -26,7 +26,7 @@ GitHub **turns a schedule off** in a public repository after 60 days without act
 
 ## A release was withdrawn
 
-The next run hides it, and the newest remaining release becomes "latest". To hide it at once, run the workflow by hand. When the release is restored, the next run publishes the same draft again.
+The next run hides it, and the newest remaining release becomes "latest". To hide it at once, run the workflow by hand, but wait about two minutes after the withdrawal first: the public release list is cached, and a run that still reads the old list keeps the release published, or publishes it again if you have already hidden it by hand. When the release is restored, the next run publishes the same draft again.
 
 ## When a run fails
 
@@ -34,6 +34,7 @@ The run stops and says why. Nothing is published that was not verified.
 
 | Message | Meaning and what to do |
 |---|---|
+| `the release list answered …`, `the latest release answered …` (a 4xx or 5xx status, for example 502 or 530) | The server, or the way to it, is down or refuses the request. Nothing was changed. Run it again later; the next scheduled run does so anyway. |
 | `the release list is empty` | Releases are switched off on the server, or the API is broken. Nothing was changed. If all releases really must disappear, hide them by hand. |
 | `the list and the latest release disagree` | A release was being published during the run. Run it again. |
 | `would be hidden at once` | More than two releases are missing from the API. Check the website. If it is intended, run again with **allow_bulk_hide**. |
