@@ -1,0 +1,51 @@
+name: Bug report
+description: Something in the app does not work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This tracker is public. **Do not paste source code, tokens or passwords, file paths, or names of private repositories.** Remove them from screenshots too.
+        For a security problem do not open an issue: write to security@diffgrove.dev.
+  - type: input
+    id: version
+    attributes:
+      label: Diffgrove version
+      description: Shown at the bottom right of the window.
+      placeholder: "1.10.0"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "26.0"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a repository
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: How often it happens, screenshots with private names removed.
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Before you submit
+      options:
+        - label: This report contains no source code, tokens, file paths or names of private repositories.
+          required: true

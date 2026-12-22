@@ -1,0 +1,38 @@
+# Copies the stable releases of the public release API to GitHub Releases. See docs/release-sync.md.
+name: Sync releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      allow_bulk_hide:
+        description: Allow hiding more than two releases in one run
+        type: boolean
+        default: false
+  # To be enabled when the repository becomes public: a private repository spends Actions minutes.
+  # schedule:
+  #   - cron: "23 * * * *"
+
+permissions: {}
+
+concurrency:
+  group: sync-releases
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test
+        run: python3 -B -m unittest discover -s tests
+      - name: Sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BULK_HIDE: ${{ inputs.allow_bulk_hide && '--allow-bulk-hide' || '' }}
+        run: python3 -B scripts/sync_releases.py --repo "$GITHUB_REPOSITORY" ${BULK_HIDE:+"$BULK_HIDE"}

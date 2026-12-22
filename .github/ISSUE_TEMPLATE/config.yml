@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or account
+    url: https://diffgrove.dev/support
+    about: Use the support form or write to support@diffgrove.dev.
+  - name: Documentation
+    url: https://diffgrove.dev/docs
+    about: Guides, requirements and troubleshooting.
+  - name: Security problem
+    url: https://diffgrove.dev/security
+    about: Report it privately to security@diffgrove.dev, never in a public issue.
