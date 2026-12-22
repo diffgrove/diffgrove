@@ -1,10 +1,15 @@
 """Tests of scripts/sync_releases.py against an in-memory release API and an in-memory GitHub."""
 
+import base64
 import copy
 import hashlib
+import io
+import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -15,10 +20,20 @@ def payload(version):
     return ("dmg of " + version).encode()
 
 
+def archive(version):
+    return ("archive of " + version).encode()
+
+
+def signature(version):
+    return base64.b64encode(("signature of " + version).encode()).decode()
+
+
 def release(version, released_at, notes="- Something changed."):
     xyz, build = version.split("+")
-    name = f"Diffgrove_{xyz}-{build}_aarch64.dmg"
+    stem = f"Diffgrove_{xyz}-{build}_aarch64"
+    name = stem + ".dmg"
     data = payload(version)
+    update = archive(version)
     return {
         "version": version,
         "channel": "stable",
@@ -29,9 +44,10 @@ def release(version, released_at, notes="- Something changed."):
                 "platform": "macos",
                 "arch": "arm64",
                 "kind": "updater",
-                "url": f"https://diffgrove.dev/releases/{xyz}-{build}/{name[:-4]}.app.tar.gz",
-                "sha256": "0" * 64,
-                "size": 1,
+                "url": f"https://diffgrove.dev/releases/{xyz}-{build}/{stem}.app.tar.gz",
+                "sha256": hashlib.sha256(update).hexdigest(),
+                "size": len(update),
+                "signature": signature(version),
                 "min_os": "26.0",
             },
             {
@@ -45,6 +61,13 @@ def release(version, released_at, notes="- Something changed."):
             },
         ],
     }
+
+
+def installer_only(item):
+    """The same release as it was before it had an updater archive."""
+    item = copy.deepcopy(item)
+    item["artifacts"] = [a for a in item["artifacts"] if a["kind"] == "installer"]
+    return item
 
 
 R100 = release("1.0.0+10", "2026-11-25T06:00:10Z")
@@ -65,9 +88,35 @@ class FakeApi:
         self.page = page
         self.hidden_from_list = set()
         self.list_status = 200
+        self.manifest_status = 200
+        self.manifest = None  # set to answer something else than the releases say
+        self.manifest_calls = 0
+
+    def live_manifest(self, rows):
+        """What the server's `latest.json` answers: the newest release with a Mac updater archive."""
+        for row in rows:
+            for artifact in row["artifacts"]:
+                if (artifact["platform"], artifact["kind"]) == ("macos", "updater"):
+                    return 200, {
+                        "version": row["version"],
+                        "pub_date": row["released_at"],
+                        "notes": row["notes_md"],
+                        "platforms": {"darwin-aarch64": {
+                            "url": artifact["url"], "signature": artifact["signature"],
+                        }},
+                        "min_os": {"darwin-aarch64": artifact["min_os"]},
+                    }
+        return 204, {}
 
     def get_json(self, path):
         rows = sorted(self.releases, key=order, reverse=True)
+        if path == "/v1/updates/stable/latest.json":
+            self.manifest_calls += 1
+            if self.manifest_status != 200:
+                return self.manifest_status, {}
+            if self.manifest is not None:
+                return 200, self.manifest
+            return self.live_manifest(rows)
         if path.startswith("/v1/releases/latest"):
             if "platform=macos" in path:
                 rows = [r for r in rows if any(a["platform"] == "macos" for a in r["artifacts"])]
@@ -96,6 +145,7 @@ class FakeGitHub:
         self.latest = None
         self.writes = []
         self.counter = 0
+        self.interrupt = None  # name of a file whose upload fails
 
     def _find(self, release_id):
         return next(r for r in self.releases if r["id"] == release_id)
@@ -131,6 +181,10 @@ class FakeGitHub:
 
     def upload_asset(self, release_id, path, name):
         row = self._find(release_id)
+        if name == self.interrupt:
+            raise sync.SyncError("network")
+        if any(a["name"] == name for a in row["assets"]):
+            raise sync.SyncError("already_exists")
         data = Path(path).read_bytes()
         self.counter += 1
         asset = {
@@ -139,6 +193,7 @@ class FakeGitHub:
             "size": len(data),
             "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
             "state": "uploaded",
+            "data": data,
         }
         self.writes.append(("upload", row["tag_name"], name))
         row["assets"].append(asset)
@@ -158,19 +213,31 @@ class FakeGitHub:
     def published(self):
         return sorted(r["tag_name"] for r in self.releases if not r["draft"])
 
+    def asset(self, tag, ending):
+        return next(a for a in self.by_tag(tag)["assets"] if a["name"].endswith(ending))
+
+    def names(self, tag):
+        return [a["name"] for a in self.by_tag(tag)["assets"]]
+
+    def uploads(self):
+        return [(w[1], w[2]) for w in self.writes if w[0] == "upload"]
+
 
 class Downloads:
     def __init__(self):
         self.urls = []
         self.broken = set()
+        self.broken_archives = {}  # version -> what comes instead of the archive
 
     def __call__(self, url, target, limit):
         self.urls.append(url)
-        name = url.rsplit("/", 1)[1]
-        xyz, build = name[len("Diffgrove_"):-len("_aarch64.dmg")].split("-")
-        data = payload(f"{xyz}+{build}")
-        if f"{xyz}+{build}" in self.broken:
+        stem, ending = url.rsplit("/", 1)[1].split("_aarch64.")
+        version = stem.removeprefix("Diffgrove_").replace("-", "+")
+        data = {"dmg": payload, "app.tar.gz": archive}[ending](version)
+        if version in self.broken:
             data = b"x" * len(data)
+        if ending == "app.tar.gz":
+            data = self.broken_archives.get(version, data)
         Path(target).write_bytes(data[:limit])
 
 
@@ -206,7 +273,7 @@ class SyncTest(unittest.TestCase):
         self.run_sync(FakeApi(R100))
 
         kinds = [w[0] for w in self.github.writes]
-        self.assertEqual(kinds, ["tag", "create", "upload", "update"])
+        self.assertEqual(kinds, ["tag", "create", "upload", "upload", "upload", "update"])
 
     def test_second_run_writes_nothing(self):
         api = FakeApi(R100, R110, R120)
@@ -309,12 +376,31 @@ class SyncTest(unittest.TestCase):
         self.assertIn("support@diffgrove.dev", body)
 
     def test_changed_notes_are_updated_and_nothing_else(self):
+        self.run_sync(FakeApi(installer_only(R100)))
+        self.github.writes.clear()
+
+        corrected = release("1.0.0+10", "2026-11-25T06:00:10Z", "- Corrected.")
+        self.run_sync(FakeApi(installer_only(corrected)))
+
+        self.assertEqual(self.github.writes, [("update", "v1.0.0", ["body", "name"])])
+
+    def test_notes_edited_on_github_are_repaired_without_an_upload(self):
+        self.run_sync(FakeApi(R100))
+        self.github.releases[0]["body"] += "\nedited by hand"
+        self.github.writes.clear()
+
+        self.run_sync(FakeApi(R100))
+
+        self.assertEqual(self.github.writes, [("update", "v1.0.0", ["body", "name"])])
+
+    def test_notes_changed_on_the_server_stop_the_run_at_the_published_manifest(self):
         self.run_sync(FakeApi(R100))
         self.github.writes.clear()
 
-        self.run_sync(FakeApi(release("1.0.0+10", "2026-11-25T06:00:10Z", "- Corrected.")))
+        with self.assertRaisesRegex(sync.SyncError, "differs from the API: latest.json"):
+            self.run_sync(FakeApi(release("1.0.0+10", "2026-11-25T06:00:10Z", "- Corrected.")))
 
-        self.assertEqual(self.github.writes, [("update", "v1.0.0", ["body", "name"])])
+        self.assertEqual(self.github.writes, [])
 
     def test_unexpected_download_address_is_refused(self):
         bad = copy.deepcopy(R100)
@@ -400,7 +486,259 @@ class SyncTest(unittest.TestCase):
         self.run_sync(FakeApi(R100, R110), dry_run=True)
 
         self.assertEqual(self.github.writes, [])
-        self.assertEqual(len(self.downloads.urls), 2)
+        self.assertEqual(len(self.downloads.urls), 4)
+
+    # The updater archive and latest.json.
+
+    def test_a_release_gets_the_installer_the_archive_and_then_the_manifest(self):
+        self.run_sync(FakeApi(R100))
+
+        self.assertEqual(self.github.names("v1.0.0"), [
+            "Diffgrove_1.0.0-10_aarch64.dmg",
+            "Diffgrove_1.0.0-10_aarch64.app.tar.gz",
+            "latest.json",
+        ])
+        self.assertEqual(
+            self.github.asset("v1.0.0", ".app.tar.gz")["data"], archive("1.0.0+10"))
+
+    def test_manifest_is_the_server_manifest_in_fixed_bytes(self):
+        notes = "- \u2318Z undoes. Thanks @someone, see #12."
+
+        self.run_sync(FakeApi(release("1.0.0+10", "2026-11-25T06:00:10Z", notes)))
+
+        self.assertEqual(
+            self.github.asset("v1.0.0", "latest.json")["data"],
+            ('{"version":"1.0.0+10","pub_date":"2026-11-25T06:00:10Z",'
+             '"notes":"- \u2318Z undoes. Thanks @someone, see #12.",'
+             '"platforms":{"darwin-aarch64":{'
+             '"url":"https://diffgrove.dev/releases/1.0.0-10/Diffgrove_1.0.0-10_aarch64.app.tar.gz",'
+             '"signature":"c2lnbmF0dXJlIG9mIDEuMC4wKzEw"}},'
+             '"min_os":{"darwin-aarch64":"26.0"}}').encode("utf-8"),
+        )
+
+    def test_release_without_an_archive_gets_only_the_installer(self):
+        self.run_sync(FakeApi(installer_only(R100)))
+
+        self.assertEqual(self.github.names("v1.0.0"), ["Diffgrove_1.0.0-10_aarch64.dmg"])
+        self.assertEqual(self.github.published(), ["v1.0.0"])
+
+    def test_published_releases_with_only_the_installer_are_completed(self):
+        self.run_sync(FakeApi(installer_only(R100), installer_only(R110)))
+        self.github.writes.clear()
+        self.downloads.urls.clear()
+
+        self.run_sync(FakeApi(R100, R110))
+
+        self.assertEqual(self.github.uploads(), [
+            ("v1.0.0", "Diffgrove_1.0.0-10_aarch64.app.tar.gz"),
+            ("v1.0.0", "latest.json"),
+            ("v1.1.0", "Diffgrove_1.1.0-20_aarch64.app.tar.gz"),
+            ("v1.1.0", "latest.json"),
+        ])
+        self.assertEqual([w[0] for w in self.github.writes], ["upload"] * 4)
+        self.assertEqual([url.rsplit(".", 2)[1:] for url in self.downloads.urls],
+                         [["tar", "gz"], ["tar", "gz"]])
+        self.assertEqual(self.github.published(), ["v1.0.0", "v1.1.0"])
+        self.assertEqual(self.github.latest, self.github.by_tag("v1.1.0")["id"])
+
+    def test_second_run_does_not_ask_for_the_live_manifest(self):
+        api = FakeApi(R100, R110)
+        self.run_sync(api)
+        api.manifest_calls = 0
+
+        self.run_sync(api)
+
+        self.assertEqual(api.manifest_calls, 0)
+
+    def test_two_archives_are_refused(self):
+        bad = copy.deepcopy(R100)
+        bad["artifacts"].append(copy.deepcopy(bad["artifacts"][0]))
+
+        with self.assertRaisesRegex(sync.SyncError, "more than one updater"):
+            self.run_sync(FakeApi(bad))
+
+        self.assertEqual(self.github.writes, [])
+
+    def test_unexpected_archive_metadata_is_refused(self):
+        good = R100["artifacts"][0]["url"]
+        for field, value in (
+            ("url", "https://example.com/Diffgrove_1.0.0-10_aarch64.app.tar.gz"),
+            ("url", good.replace("_aarch64", "_x64")),
+            ("url", good + "?x=1"),
+            ("size", 0),
+            ("size", "17"),
+            ("size", sync.MAX_SIZE + 1),
+            ("sha256", "A" * 64),
+            ("signature", None),
+            ("signature", ""),
+            ("signature", "not base64!"),
+            ("signature", "abc=\n"),
+            ("signature", "a" * 2049),
+            ("min_os", "26.x"),
+        ):
+            with self.subTest(field=field, value=value):
+                bad = copy.deepcopy(R100)
+                bad["artifacts"][0][field] = value
+
+                with self.assertRaises(sync.SyncError):
+                    self.run_sync(FakeApi(bad))
+
+                self.assertEqual(self.github.writes, [])
+
+    def test_archive_with_the_wrong_hash_or_size_publishes_nothing(self):
+        for message, data in (
+            ("SHA-256", b"x" * len(archive("1.1.0+20"))),
+            ("size", archive("1.1.0+20") + b"x"),
+            ("size", archive("1.1.0+20")[:-1]),
+        ):
+            with self.subTest(data=data):
+                self.downloads.broken_archives = {"1.1.0+20": data}
+
+                with self.assertRaisesRegex(sync.SyncError, "app.tar.gz: the " + message):
+                    self.run_sync(FakeApi(R100, R110))
+
+                self.assertEqual(self.github.writes, [])
+
+    def test_live_manifest_that_disagrees_publishes_nothing_but_still_hides(self):
+        other = FakeApi(R100).get_json("/v1/updates/stable/latest.json")[1]
+        for status, manifest in ((200, other), (204, None), (500, None)):
+            with self.subTest(status=status):
+                self.github = FakeGitHub()
+                self.run_sync(FakeApi(R100, R110))
+                self.github.writes.clear()
+                api = FakeApi(R100, R120)
+                api.manifest_status, api.manifest = status, manifest
+
+                with self.assertRaisesRegex(sync.SyncError, "update manifest"):
+                    self.run_sync(api)
+
+                self.assertEqual(self.github.writes, [("update", "v1.1.0", ["draft"])])
+                self.assertEqual(self.github.published(), ["v1.0.0"])
+
+    def test_live_manifest_that_differs_in_one_field_stops_the_completion(self):
+        for field in ("version", "pub_date", "notes", "platforms", "min_os"):
+            with self.subTest(field=field):
+                self.github = FakeGitHub()
+                self.run_sync(FakeApi(installer_only(R100), installer_only(R110)))
+                self.github.writes.clear()
+                api = FakeApi(R100, R110)
+                api.manifest = FakeApi(R100, R110).get_json("/v1/updates/stable/latest.json")[1]
+                api.manifest[field] = "other"
+
+                with self.assertRaisesRegex(sync.SyncError, "update manifest"):
+                    self.run_sync(api)
+
+                self.assertEqual(self.github.writes, [])
+
+    def test_newest_archive_is_compared_even_below_a_release_without_one(self):
+        api = FakeApi(R100, installer_only(R110))
+
+        self.run_sync(api)
+
+        self.assertEqual(api.manifest_calls, 1)
+        self.assertIn("latest.json", self.github.names("v1.0.0"))
+        self.assertNotIn("latest.json", self.github.names("v1.1.0"))
+
+    def test_dry_run_compares_the_manifest_too(self):
+        api = FakeApi(R100)
+        api.manifest_status = 204
+
+        with self.assertRaisesRegex(sync.SyncError, "update manifest"):
+            self.run_sync(api, dry_run=True)
+
+    def test_new_release_interrupted_before_the_manifest_stays_a_draft_and_is_resumed(self):
+        self.github.interrupt = "latest.json"
+        with self.assertRaises(sync.SyncError):
+            self.run_sync(FakeApi(R100))
+        self.assertEqual(self.github.published(), [])
+        self.github.interrupt = None
+        self.github.writes.clear()
+        self.downloads.urls.clear()
+
+        self.run_sync(FakeApi(R100))
+
+        self.assertEqual(self.github.uploads(), [("v1.0.0", "latest.json")])
+        self.assertEqual(self.downloads.urls, [])
+        self.assertEqual(self.github.published(), ["v1.0.0"])
+
+    def test_completion_interrupted_before_the_manifest_is_resumed(self):
+        self.run_sync(FakeApi(installer_only(R100)))
+        self.github.interrupt = "latest.json"
+        with self.assertRaises(sync.SyncError):
+            self.run_sync(FakeApi(R100))
+        self.github.interrupt = None
+        self.github.writes.clear()
+        self.downloads.urls.clear()
+
+        self.run_sync(FakeApi(R100))
+
+        self.assertEqual(self.github.uploads(), [("v1.0.0", "latest.json")])
+        self.assertEqual(self.downloads.urls, [])
+        self.assertEqual(len(self.github.names("v1.0.0")), 3)
+
+    def test_an_upload_that_never_finished_is_replaced(self):
+        self.run_sync(FakeApi(R100))
+        stuck = self.github.asset("v1.0.0", ".app.tar.gz")
+        stuck.update(state="starter", size=0, digest=None)
+        self.github.writes.clear()
+
+        self.run_sync(FakeApi(R100))
+
+        self.assertEqual([w[0] for w in self.github.writes], ["delete_asset", "upload"])
+        self.assertEqual(self.github.asset("v1.0.0", ".app.tar.gz")["state"], "uploaded")
+
+    def test_changed_published_archive_or_manifest_stops_the_run(self):
+        for ending in (".app.tar.gz", "latest.json"):
+            with self.subTest(ending=ending):
+                self.github = FakeGitHub()
+                self.run_sync(FakeApi(R100))
+                self.github.asset("v1.0.0", ending)["digest"] = "sha256:" + "f" * 64
+                self.github.writes.clear()
+
+                with self.assertRaisesRegex(sync.SyncError, "differs from the API"):
+                    self.run_sync(FakeApi(R100, R110))
+
+                self.assertEqual(self.github.writes, [])
+
+    def test_after_the_newest_is_hidden_latest_has_its_own_manifest(self):
+        self.run_sync(FakeApi(R100, R110, R120))
+
+        self.run_sync(FakeApi(R100, R110))
+
+        self.assertEqual(self.github.latest, self.github.by_tag("v1.1.0")["id"])
+        manifest = json.loads(self.github.asset("v1.1.0", "latest.json")["data"])
+        self.assertEqual(manifest["version"], "1.1.0+20")
+
+    def test_a_withdrawn_release_is_not_completed(self):
+        self.run_sync(FakeApi(installer_only(R100), installer_only(R110)))
+
+        self.run_sync(FakeApi(R100))
+
+        self.assertTrue(self.github.by_tag("v1.1.0")["draft"])
+        self.assertEqual(self.github.names("v1.1.0"), ["Diffgrove_1.1.0-20_aarch64.dmg"])
+
+
+class TransportTest(unittest.TestCase):
+    """The two adapters that talk to the outside, with the outside replaced."""
+
+    def test_no_content_from_the_release_api_is_a_status_not_a_parse_error(self):
+        response = io.BytesIO(b"")
+        response.status = 204
+        with mock.patch.object(sync, "open_url", return_value=response):
+            self.assertEqual(sync.ReleaseApi().get_json("/x"), (204, {}))
+
+    def test_every_file_is_uploaded_with_its_content_type(self):
+        done = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+        with mock.patch.object(sync.subprocess, "run", return_value=done) as run:
+            for name in ("a.dmg", "a.app.tar.gz", "latest.json"):
+                sync.GitHub("o/r").upload_asset(1, "/tmp/" + name, name)
+
+        headers = [call.args[0][call.args[0].index("--header") + 1] for call in run.call_args_list]
+        self.assertEqual(headers, [
+            "Content-Type: application/x-apple-diskimage",
+            "Content-Type: application/gzip",
+            "Content-Type: application/json",
+        ])
 
 
 if __name__ == "__main__":

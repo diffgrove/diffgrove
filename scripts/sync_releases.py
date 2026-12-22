@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Mirror the stable Diffgrove releases of the public release API to GitHub Releases.
 
-The API is the source of truth. A release it offers is published here with its installer and notes; a
-release it no longer offers is turned back into a draft, which hides it. Everything that comes from
-the API is treated as untrusted input: strict patterns for what becomes a name or an address, the
-installer checked by size and SHA-256 before anything is published, and the notes only ever sent as
-JSON data. Running it again changes nothing. See docs/release-sync.md.
+The API is the source of truth. A release it offers is published here with its installer, the archive
+the app updates itself from, the update manifest (latest.json) and the notes; a release it no longer
+offers is turned back into a draft, which hides it. Everything that comes from the API is treated as
+untrusted input: strict patterns for what becomes a name or an address, every file checked by size
+and SHA-256 before anything is published, and the notes only ever sent as JSON data. Running it again
+changes nothing. See docs/release-sync.md.
 """
 
 import argparse
@@ -34,6 +35,16 @@ NUMBER = r"(?:0|[1-9][0-9]{0,8})"
 VERSION = re.compile(rf"({NUMBER}\.{NUMBER}\.{NUMBER})\+({NUMBER})")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 OS_VERSION = re.compile(r"[0-9]{1,3}(\.[0-9]{1,3}){0,2}")
+# The shape the release server accepts. Whether a signature is genuine is for the app to check.
+SIGNATURE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+MAX_SIGNATURE = 2048
+MANIFEST = "latest.json"
+MANIFEST_PATH = "/v1/updates/stable/latest.json"
+CONTENT_TYPES = {
+    ".dmg": "application/x-apple-diskimage",
+    ".tar.gz": "application/gzip",
+    ".json": "application/json",
+}
 # The first line of every release this script owns. Releases without it are never touched.
 MARKER = re.compile(r"<!-- release ([0-9.]+\+[0-9]+) -->")
 
@@ -57,32 +68,71 @@ class Release:
             if not isinstance(notes, str) or len(notes) > MAX_NOTES:
                 raise SyncError(f"{version}: notes are missing or too long")
             self.notes = notes
-            self.installer = self._installer(item["artifacts"])
+            self.installer = self._artifact(item["artifacts"], "installer", "dmg")
+            self.updater = self._artifact(item["artifacts"], "updater", "app.tar.gz")
+            self.files = self._files()
         except (KeyError, TypeError, ValueError) as problem:
             raise SyncError(f"malformed release in the API answer: {problem!r}") from problem
 
-    def _installer(self, artifacts):
+    def _artifact(self, artifacts, kind, ending):
+        """The Mac artifact of one kind, checked, or None when the release has none."""
         found = [
             a for a in artifacts
-            if (a["platform"], a["arch"], a["kind"]) == ("macos", "arm64", "installer")
+            if (a["platform"], a["arch"], a["kind"]) == ("macos", "arm64", kind)
         ]
         if not found:
-            return None  # a release without a Mac installer is not copied
+            return None
         if len(found) > 1:
-            raise SyncError(f"{self.version}: more than one installer")
+            raise SyncError(f"{self.version}: more than one {kind}")
         artifact = found[0]
-        name = f"Diffgrove_{self.number}-{self.build}_aarch64.dmg"
+        name = f"Diffgrove_{self.number}-{self.build}_aarch64.{ending}"
         url = f"{DOWNLOAD_BASE}{self.number}-{self.build}/{name}"
         size, digest, min_os = artifact["size"], artifact["sha256"], artifact["min_os"]
         if artifact["url"] != url:
             raise SyncError(f"{self.version}: unexpected download address {artifact['url']!r}")
         if type(size) is not int or not 0 < size <= MAX_SIZE:
-            raise SyncError(f"{self.version}: unexpected size {size!r}")
+            raise SyncError(f"{self.version}: unexpected {kind} size {size!r}")
         if not isinstance(digest, str) or not SHA256.fullmatch(digest):
-            raise SyncError(f"{self.version}: unexpected SHA-256")
+            raise SyncError(f"{self.version}: unexpected {kind} SHA-256")
         if not isinstance(min_os, str) or not OS_VERSION.fullmatch(min_os):
             raise SyncError(f"{self.version}: unexpected minimum system")
-        return {"name": name, "url": url, "size": size, "sha256": digest, "min_os": min_os}
+        checked = {"name": name, "url": url, "size": size, "sha256": digest, "min_os": min_os}
+        if kind == "updater":
+            signature = artifact["signature"]
+            if (not isinstance(signature, str) or len(signature) > MAX_SIGNATURE
+                    or not SIGNATURE.fullmatch(signature)):
+                raise SyncError(f"{self.version}: unexpected signature")
+            checked["signature"] = signature
+        return checked
+
+    def _files(self):
+        """What the release on GitHub has to hold, in upload order: the manifest comes last, so that
+        it never names an archive that is not there yet. A release without a Mac installer is not
+        copied, one without an updater archive gets the installer alone."""
+        if self.installer is None:
+            return []
+        if self.updater is None:
+            return [self.installer]
+        data = self._manifest()
+        manifest = {"name": MANIFEST, "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(), "data": data}
+        return [self.installer, self.updater, manifest]
+
+    def _manifest(self):
+        """latest.json with the content of the server's manifest: the addresses stay the server's,
+        the notes stay as written. The bytes depend only on the release, so another run produces
+        the same file."""
+        updater = self.updater
+        content = {
+            "version": self.version,
+            "pub_date": self.released_at,
+            "notes": self.notes,
+            "platforms": {"darwin-aarch64": {
+                "url": updater["url"], "signature": updater["signature"],
+            }},
+            "min_os": {"darwin-aarch64": updater["min_os"]},
+        }
+        return json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     @property
     def order(self):
@@ -169,30 +219,70 @@ def owned_releases(github):
     return owned
 
 
-def has_asset(row, installer):
-    """True when the file is there and is the right one, False when it has to be uploaded."""
-    for asset in row["assets"]:
-        if asset["name"] != installer["name"]:
-            continue
-        same = asset.get("state") == "uploaded" and asset["size"] == installer["size"]
-        if same and asset.get("digest") not in (None, "sha256:" + installer["sha256"]):
-            same = False
-        return same
-    return False
+def find_asset(row, name):
+    return next((asset for asset in row["assets"] if asset["name"] == name), None)
 
 
-def verified_download(download, installer, directory):
-    path = os.path.join(directory, installer["name"])
-    download(installer["url"], path, installer["size"] + 1)
+def is_same(asset, file):
+    """An asset that is complete and carries exactly this file."""
+    return (asset.get("state") == "uploaded" and asset["size"] == file["size"]
+            and asset.get("digest") in (None, "sha256:" + file["sha256"]))
+
+
+def differing(row, release):
+    """The files of a release that hold something else than they should. An upload that never
+    finished is not one of them: nobody can download it, so it is uploaded again."""
+    names = []
+    for file in release.files:
+        asset = find_asset(row, file["name"])
+        if asset and asset.get("state") == "uploaded" and not is_same(asset, file):
+            names.append(file["name"])
+    return names
+
+
+def lacking(row, release):
+    """The files still to be uploaded to a release; row is None before the release exists."""
+    if row is None:
+        return release.files
+    return [
+        file for file in release.files
+        if not (asset := find_asset(row, file["name"])) or not is_same(asset, file)
+    ]
+
+
+def verified_download(download, file, directory):
+    path = os.path.join(directory, file["name"])
+    download(file["url"], path, file["size"] + 1)
     digest = hashlib.sha256()
-    with open(path, "rb") as file:
-        for chunk in iter(lambda: file.read(1 << 20), b""):
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
             digest.update(chunk)
-    if os.path.getsize(path) != installer["size"]:
-        raise SyncError(f"{installer['name']}: the size does not match")
-    if digest.hexdigest() != installer["sha256"]:
-        raise SyncError(f"{installer['name']}: the SHA-256 does not match")
+    if os.path.getsize(path) != file["size"]:
+        raise SyncError(f"{file['name']}: the size does not match")
+    if digest.hexdigest() != file["sha256"]:
+        raise SyncError(f"{file['name']}: the SHA-256 does not match")
     return path
+
+
+def prepare(download, file, directory):
+    """A local copy of one file to upload: downloaded and verified, or written here (latest.json)."""
+    if "data" not in file:
+        return verified_download(download, file, directory)
+    path = os.path.join(directory, file["name"])
+    with open(path, "wb") as stream:
+        stream.write(file["data"])
+    return path
+
+
+def check_live_manifest(api, release):
+    """latest.json of the newest release has to say what the server says right now. Anything else
+    (a difference, no manifest, an error) means nothing may be published."""
+    status, live = api.get_json(MANIFEST_PATH)
+    if status != 200:
+        raise SyncError(f"the update manifest answered {status}: nothing is published")
+    if live != json.loads(next(f["data"] for f in release.files if f["name"] == MANIFEST)):
+        raise SyncError(f"{release.version}: latest.json would differ from the live update "
+                        "manifest: nothing is published")
 
 
 def free_tag(github, taken, release):
@@ -225,27 +315,47 @@ def sync(api, github, download, *, log=print, dry_run=False, allow_bulk_hide=Fal
     # A published file is never replaced: a difference means somebody has to look.
     for release in releases:
         row = owned.get(release.version)
-        if row and release.installer and not row["draft"] and not has_asset(row, release.installer):
-            raise SyncError(f"{release.version}: the published file differs from the API")
+        if row and not row["draft"] and (names := differing(row, release)):
+            raise SyncError(
+                f"{release.version}: the published file differs from the API: {', '.join(names)}")
 
+    # New releases, drafts, and published releases that lack a file.
     pending = sorted(
         (r for r in releases
-         if r.installer and (r.version not in owned or owned[r.version]["draft"])),
+         if r.installer and (r.version not in owned or owned[r.version]["draft"]
+                             or lacking(owned[r.version], r))),
         key=lambda r: r.order,
     )
+    going_public = {
+        r.version for r in pending if r.version not in owned or owned[r.version]["draft"]
+    }
+
+    # The newest release with an updater archive is the one the server's manifest names.
+    newest_update = max(
+        (r for r in releases if r.installer and r.updater), key=lambda r: r.order, default=None)
+    if newest_update in pending:
+        check_live_manifest(api, newest_update)
+
     with tempfile.TemporaryDirectory() as directory:
         # Verify every file that is about to be uploaded before the first one is published.
         paths = {}
         for release in pending:
-            row = owned.get(release.version)
-            if row is None or not has_asset(row, release.installer):
-                log(f"verify {release.installer['name']}")
-                paths[release.version] = verified_download(download, release.installer, directory)
+            # Every release has its own latest.json, so every release has its own directory.
+            place = os.path.join(directory, f"{release.number}-{release.build}")
+            os.mkdir(place)
+            for file in lacking(owned.get(release.version), release):
+                if "url" in file:
+                    log(f"verify {file['name']}")
+                paths[release.version, file["name"]] = prepare(download, file, place)
 
         taken = {row["tag_name"] for row in github.list_releases()}
         for release in pending:
             row = owned.get(release.version)
-            log(f"publish {release.version}")
+            missing = lacking(row, release)
+            if release.version in going_public:
+                log(f"publish {release.version}")
+            else:
+                log(f"add {', '.join(f['name'] for f in missing)} to {release.version}")
             if dry_run:
                 continue
             if row is None:
@@ -254,24 +364,24 @@ def sync(api, github, download, *, log=print, dry_run=False, allow_bulk_hide=Fal
                 if github.tag_message(tag) is None:
                     github.create_tag(tag, f"Release {release.version}", release.released_at)
                 row = github.create_draft(tag, title(release), body(release))
-            if release.version in paths:
-                for asset in row["assets"]:
-                    if asset["name"] == release.installer["name"]:
-                        github.delete_asset(asset["id"])
+            for file in missing:
+                old = find_asset(row, file["name"])
+                if old:
+                    github.delete_asset(old["id"])
                 asset = github.upload_asset(
-                    row["id"], paths[release.version], release.installer["name"]
+                    row["id"], paths[release.version, file["name"]], file["name"])
+                if not is_same(asset, file):
+                    raise SyncError(
+                        f"{release.version}: the uploaded {file['name']} does not match")
+            if release.version in going_public:
+                github.update_release(
+                    row["id"], draft=False, name=title(release), body=body(release),
+                    make_latest="true" if release.version == latest.version else "false",
                 )
-                if not has_asset({"assets": [asset]}, release.installer):
-                    raise SyncError(f"{release.version}: the uploaded file does not match")
-            github.update_release(
-                row["id"], draft=False, name=title(release), body=body(release),
-                make_latest="true" if release.version == latest.version else "false",
-            )
 
-    published_now = {r.version for r in pending}
     for release in releases:
         row = owned.get(release.version)
-        if not row or not release.installer or release.version in published_now:
+        if not row or not release.installer or release.version in going_public:
             continue
         wanted = {"name": title(release), "body": body(release)}
         if wanted["name"] != row["name"] or wanted["body"] != row["body"].replace("\r\n", "\n"):
@@ -286,7 +396,8 @@ def sync(api, github, download, *, log=print, dry_run=False, allow_bulk_hide=Fal
         if github.latest_release_id() != newest["id"]:
             log(f"mark {latest.version} as latest")
             github.update_release(newest["id"], make_latest="true")
-    log(f"done: {len(releases)} offered, {len(pending)} published, {len(withdrawn)} hidden"
+    log(f"done: {len(releases)} offered, {len(going_public)} published, "
+        f"{len(pending) - len(going_public)} completed, {len(withdrawn)} hidden"
         + (" (dry run, nothing written)" if dry_run else ""))
 
 
@@ -309,6 +420,8 @@ class ReleaseApi:
     def get_json(self, path):
         try:
             with open_url(API_BASE + path) as response:
+                if response.status == 204:  # the manifest of a channel without an update
+                    return response.status, {}
                 return response.status, json.load(response)
         except urllib.error.HTTPError as error:
             return error.code, {}
@@ -401,8 +514,9 @@ class GitHub:
     def upload_asset(self, release_id, path, name):
         url = (f"https://uploads.github.com/{self.base}/releases/{int(release_id)}/assets"
                f"?name={urllib.parse.quote(name)}")
+        content = next(kind for ending, kind in CONTENT_TYPES.items() if name.endswith(ending))
         return self._call("POST", url, extra=(
-            "--header", "Content-Type: application/x-apple-diskimage", "--input", path))
+            "--header", f"Content-Type: {content}", "--input", path))
 
     def delete_asset(self, asset_id):
         self._call("DELETE", f"{self.base}/releases/assets/{int(asset_id)}")
