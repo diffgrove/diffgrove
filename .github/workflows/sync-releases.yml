@@ -8,9 +8,9 @@ on:
         description: Allow hiding more than two releases in one run
         type: boolean
         default: false
-  # To be enabled when the repository becomes public: a private repository spends Actions minutes.
-  # schedule:
-  #   - cron: "23 * * * *"
+  # Every hour, off the full hour, where GitHub delays scheduled runs the most.
+  schedule:
+    - cron: "23 * * * *"
 
 permissions: {}
 
