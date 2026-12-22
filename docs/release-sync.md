@@ -34,7 +34,7 @@ Running it twice is safe: the second run changes nothing.
 
 ## Schedule
 
-The workflow also runs by itself every hour, at minute 23. GitHub can start a scheduled run late, or skip it under load.
+The workflow also runs by itself every hour, at minute 37. GitHub can start a scheduled run late, or skip it under load.
 
 GitHub **turns a schedule off** in a public repository after 60 days without activity and sends an e-mail. Turn it on again in **Actions → Sync releases → Enable workflow**, or with `gh workflow enable sync-releases.yml --repo diffgrove/diffgrove`.
 

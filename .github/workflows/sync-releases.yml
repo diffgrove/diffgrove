@@ -10,7 +10,7 @@ on:
         default: false
   # Every hour, off the full hour, where GitHub delays scheduled runs the most.
   schedule:
-    - cron: "23 * * * *"
+    - cron: "37 * * * *"
 
 permissions: {}
 
