@@ -60,7 +60,7 @@ Git comes with the app. Linux and Windows are planned, without a date; support f
 2. Check its SHA-256 (below).
 3. Open it and drag Diffgrove to Applications.
 
-The current release is signed with a Developer ID and notarized by Apple. The app looks for new versions on the Diffgrove server; you can turn that off in **Settings › Updates**. More: [install guide](https://diffgrove.dev/docs/install).
+The current release is signed with a Developer ID and notarized by Apple. The app looks for new versions on the Diffgrove server, and in the releases of this repository when the server does not answer; it downloads a new version from here first. You can turn the check off in **Settings › Updates**. More: [install guide](https://diffgrove.dev/docs/install).
 
 ### Check the download
 
