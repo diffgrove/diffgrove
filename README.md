@@ -76,7 +76,7 @@ Diffgrove is free to download and use, for personal and commercial work, and Git
 
 ## Privacy
 
-Your code and diffs never go to the Diffgrove server, and the app has no telemetry, analytics or crash reporting. If you turn on AI review, the Claude Code or Codex tool you installed sends the merge request and the code it reads to its own provider under your account. Full text: [privacy](https://diffgrove.dev/privacy).
+Your code and diffs never go to the Diffgrove server, and the app has no telemetry, analytics or crash reporting. If you turn on AI review, ask about a change or hand work to an agent, the Claude Code or Codex you installed sends what it reads to its own provider under your account. Full text: [privacy](https://diffgrove.dev/privacy).
 
 ## Help and bug reports
 
