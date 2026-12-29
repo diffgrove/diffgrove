@@ -28,7 +28,7 @@
   <img src="assets/review-light.png" alt="Reviewing a change hunk by hunk while the diff stays live">
 </picture>
 
-**Diffgrove is not open source.** The source code of the app is not public. This repository holds the release notes, the downloads and the issue tracker.
+**Diffgrove is not open source.** The source code of the app is not public. This repository holds the release notes, the downloads and the issue tracker. The app includes open source software: [licenses and source code of those parts](https://diffgrove.dev/open-source).
 
 ## What it does
 
@@ -52,7 +52,7 @@
 - macOS 26 or later
 - A Mac with Apple silicon
 
-Git comes with the app. Linux and Windows are planned, without a date; support for Intel Macs is not promised. Details: [system requirements](https://diffgrove.dev/docs/system-requirements).
+Git comes with the app. For Linux there is a beta for Ubuntu 24.04 on ARM64 that does less than the Mac app; its file and its limits are in the [releases](https://github.com/diffgrove/diffgrove/releases) here. Linux on x86-64 and Windows are planned, without a date; support for Intel Macs is not promised. Details: [system requirements](https://diffgrove.dev/docs/system-requirements).
 
 ## Install
 

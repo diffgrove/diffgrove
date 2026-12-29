@@ -63,12 +63,47 @@ def release(version, released_at, notes="- Something changed."):
     }
 
 
+def appimage(version):
+    return ("appimage of " + version).encode()
+
+
+def with_linux(item, folder="-linux-arm64"):
+    """The same release with the files of Linux on ARM, joined to it later (folder "-linux-arm64")
+    or published with it (folder "")."""
+    item = copy.deepcopy(item)
+    version = item["version"]
+    xyz, build = version.split("+")
+    stem = f"Diffgrove_{xyz}-{build}_aarch64"
+    data = appimage(version)
+    for kind, ending in (("installer", ".AppImage"), ("updater", ".update.AppImage")):
+        item["artifacts"].append({
+            "platform": "linux",
+            "arch": "arm64",
+            "kind": kind,
+            "url": f"https://diffgrove.dev/releases/{xyz}-{build}{folder}/{stem}{ending}",
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+            "signature": signature(f"{kind} of {version}"),
+            "min_os": "2.38",
+        })
+    return item
+
+
+def linux_files(version):
+    xyz, build = version.split("+")
+    name = f"Diffgrove_{xyz}-{build}_aarch64.AppImage"
+    return [name, name + ".sig"]
+
+
 def installer_only(item):
     """The same release as it was before it had an updater archive."""
     item = copy.deepcopy(item)
     item["artifacts"] = [a for a in item["artifacts"] if a["kind"] == "installer"]
     return item
 
+
+OPEN_SOURCE_LINE = ("Diffgrove includes open source software. Licenses and source code of those parts: "
+                    "https://diffgrove.dev/open-source")
 
 R100 = release("1.0.0+10", "2026-11-25T06:00:10Z")
 R110 = release("1.1.0+20", "2026-11-30T21:13:01Z")
@@ -87,6 +122,7 @@ class FakeApi:
         self.releases = [copy.deepcopy(r) for r in releases]
         self.page = page
         self.hidden_from_list = set()
+        self.list_without_linux = False
         self.list_status = 200
         self.manifest_status = 200
         self.manifest = None  # set to answer something else than the releases say
@@ -129,6 +165,9 @@ class FakeApi:
             if "after=" in path:
                 start = int(path.split("after=")[1].split("&")[0])
             chunk = rows[start:start + self.page]
+            if self.list_without_linux:
+                chunk = [dict(r, artifacts=[a for a in r["artifacts"] if a["platform"] != "linux"])
+                         for r in chunk]
             following = str(start + self.page) if start + self.page < len(rows) else None
             return 200, {"items": chunk, "next": following}
         version = path.rsplit("/", 1)[1].replace("%2B", "+")
@@ -228,20 +267,23 @@ class Downloads:
         self.urls = []
         self.broken = set()
         self.broken_archives = {}  # version -> what comes instead of the archive
+        self.broken_appimage = False
 
     def __call__(self, url, target, limit):
         self.urls.append(url)
         stem, ending = url.rsplit("/", 1)[1].split("_aarch64.")
         version = stem.removeprefix("Diffgrove_").replace("-", "+")
-        data = {"dmg": payload, "app.tar.gz": archive}[ending](version)
+        data = {"dmg": payload, "app.tar.gz": archive, "AppImage": appimage}[ending](version)
         if version in self.broken:
             data = b"x" * len(data)
         if ending == "app.tar.gz":
             data = self.broken_archives.get(version, data)
+        if ending == "AppImage" and self.broken_appimage:
+            data = b"x" * len(data)
         Path(target).write_bytes(data[:limit])
 
 
-class SyncTest(unittest.TestCase):
+class SyncTestCase(unittest.TestCase):
     def setUp(self):
         self.github = FakeGitHub()
         self.downloads = Downloads()
@@ -249,6 +291,8 @@ class SyncTest(unittest.TestCase):
     def run_sync(self, api, **options):
         return sync.sync(api, self.github, self.downloads, log=lambda line: None, **options)
 
+
+class SyncTest(SyncTestCase):
     def test_first_run_publishes_every_release_oldest_first_with_latest_on_the_newest(self):
         self.run_sync(FakeApi(R100, R110, R120))
 
@@ -718,6 +762,272 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.github.names("v1.1.0"), ["Diffgrove_1.1.0-20_aarch64.dmg"])
 
 
+class LinuxTest(SyncTestCase):
+    """The AppImage for Linux on ARM and its signature, part of the release of the same version."""
+
+    def test_a_release_with_linux_gets_the_appimage_and_its_signature_before_the_manifest(self):
+        self.run_sync(FakeApi(with_linux(R100)))
+
+        self.assertEqual(self.github.names("v1.0.0"), [
+            "Diffgrove_1.0.0-10_aarch64.dmg",
+            "Diffgrove_1.0.0-10_aarch64.app.tar.gz",
+            "Diffgrove_1.0.0-10_aarch64.AppImage",
+            "Diffgrove_1.0.0-10_aarch64.AppImage.sig",
+            "latest.json",
+        ])
+        self.assertEqual(self.github.asset("v1.0.0", ".AppImage")["data"], appimage("1.0.0+10"))
+        self.assertEqual(self.github.asset("v1.0.0", ".sig")["data"],
+                         signature("installer of 1.0.0+10").encode())
+
+    def test_linux_published_with_the_release_has_the_folder_of_the_release(self):
+        self.run_sync(FakeApi(with_linux(R100, folder="")))
+
+        self.assertIn("Diffgrove_1.0.0-10_aarch64.AppImage", self.github.names("v1.0.0"))
+
+    def test_the_manifest_stays_the_one_for_the_mac(self):
+        self.run_sync(FakeApi(with_linux(R100)))
+
+        manifest = json.loads(self.github.asset("v1.0.0", "latest.json")["data"])
+        self.assertEqual(list(manifest["platforms"]), ["darwin-aarch64"])
+
+    def test_the_text_says_which_file_is_for_which_system(self):
+        self.run_sync(FakeApi(with_linux(R100)))
+
+        body = self.github.by_tag("v1.0.0")["body"]
+        self.assertIn("macOS 26 or later, Apple silicon · Linux beta on ARM64, glibc 2.38 or later", body)
+        self.assertIn("**macOS:** `Diffgrove_1.0.0-10_aarch64.dmg` below.", body)
+        self.assertIn("**Linux beta:** `Diffgrove_1.0.0-10_aarch64.AppImage` below", body)
+        self.assertIn(hashlib.sha256(appimage("1.0.0+10")).hexdigest(), body)
+        self.assertIn(R100["artifacts"][1]["sha256"], body)
+
+    def test_the_text_of_a_release_without_linux(self):
+        self.run_sync(FakeApi(R100))
+
+        self.assertEqual(self.github.by_tag("v1.0.0")["body"], "\n".join([
+            "<!-- release 1.0.0+10 -->",
+            "Released 25 November 2026 · version 1.0.0 (build 10) · macOS 26 or later, Apple silicon",
+            "",
+            "- Something changed.",
+            "",
+            "---",
+            "**Download:** `Diffgrove_1.0.0-10_aarch64.dmg` below.",
+            f"**SHA-256:** `{R100['artifacts'][1]['sha256']}`",
+            "",
+            'The "Source code" archives that GitHub adds to every release do not contain the app.',
+            "",
+            OPEN_SOURCE_LINE,
+        ]))
+
+    def test_linux_that_joins_later_is_added_to_the_published_release(self):
+        self.run_sync(FakeApi(R100, R110))
+        self.github.writes.clear()
+        self.downloads.urls.clear()
+
+        self.run_sync(FakeApi(R100, with_linux(R110)))
+
+        appimage_name, sig_name = linux_files("1.1.0+20")
+        self.assertEqual(self.github.uploads(), [("v1.1.0", appimage_name), ("v1.1.0", sig_name)])
+        self.assertEqual([w[0] for w in self.github.writes], ["upload", "upload", "update"])
+        self.assertEqual(len(self.downloads.urls), 1)
+        self.assertIn("**Linux beta:**", self.github.by_tag("v1.1.0")["body"])
+        self.assertEqual(self.github.latest, self.github.by_tag("v1.1.0")["id"])
+
+    def test_the_next_run_after_linux_joined_writes_nothing(self):
+        api = FakeApi(with_linux(R100))
+        self.run_sync(api)
+        self.github.writes.clear()
+
+        self.run_sync(api)
+
+        self.assertEqual(self.github.writes, [])
+
+    def test_withdrawn_linux_takes_its_files_and_leaves_the_mac(self):
+        self.run_sync(FakeApi(R100, with_linux(R110)))
+        self.github.writes.clear()
+
+        self.run_sync(FakeApi(R100, R110))
+
+        self.assertEqual(self.github.names("v1.1.0"), [
+            "Diffgrove_1.1.0-20_aarch64.dmg", "Diffgrove_1.1.0-20_aarch64.app.tar.gz", "latest.json",
+        ])
+        self.assertEqual([w[0] for w in self.github.writes],
+                         ["delete_asset", "delete_asset", "update"])
+        self.assertEqual(self.github.published(), ["v1.0.0", "v1.1.0"])
+        self.assertNotIn("Linux", self.github.by_tag("v1.1.0")["body"])
+        self.assertEqual(self.github.latest, self.github.by_tag("v1.1.0")["id"])
+
+    def test_restored_linux_is_uploaded_again(self):
+        self.run_sync(FakeApi(with_linux(R100)))
+        self.run_sync(FakeApi(R100))
+
+        self.run_sync(FakeApi(with_linux(R100)))
+
+        self.assertEqual(self.github.names("v1.0.0")[-2:], linux_files("1.0.0+10"))
+        self.assertIn("**Linux beta:**", self.github.by_tag("v1.0.0")["body"])
+
+    def test_withdrawn_linux_goes_even_when_publishing_something_else_fails(self):
+        self.run_sync(FakeApi(with_linux(R100)))
+        self.downloads.broken = {"1.1.0+20"}
+
+        with self.assertRaises(sync.SyncError):
+            self.run_sync(FakeApi(R100, R110))
+
+        self.assertNotIn(linux_files("1.0.0+10")[0], self.github.names("v1.0.0"))
+
+    def test_withdrawn_linux_of_a_draft_is_removed_before_it_is_public_again(self):
+        self.run_sync(FakeApi(R100, with_linux(R110)))
+        self.run_sync(FakeApi(R100))
+        self.github.writes.clear()
+
+        self.run_sync(FakeApi(R100, R110))
+
+        self.assertEqual(self.github.published(), ["v1.0.0", "v1.1.0"])
+        self.assertNotIn(linux_files("1.1.0+20")[0], self.github.names("v1.1.0"))
+        writes = self.github.writes
+        first_delete = next(n for n, w in enumerate(writes) if w[0] == "delete_asset")
+        published = next(n for n, w in enumerate(writes) if w[0] == "update" and "draft" in w[2])
+        self.assertLess(first_delete, published)
+
+    def test_linux_missing_from_the_list_but_still_served_is_not_removed(self):
+        api = FakeApi(with_linux(R100))
+        self.run_sync(api)
+        self.github.writes.clear()
+        lying = FakeApi(with_linux(R100))
+        lying.list_without_linux = True
+
+        with self.assertRaisesRegex(sync.SyncError, "Linux"):
+            self.run_sync(lying)
+
+        self.assertEqual(self.github.writes, [])
+
+    def test_removing_linux_from_many_releases_needs_the_explicit_switch(self):
+        many = [release(f"1.{n}.0+{n}", f"2026-12-0{n}T10:00:00Z") for n in range(1, 4)]
+        self.run_sync(FakeApi(*map(with_linux, many)))
+        self.github.writes.clear()
+
+        with self.assertRaisesRegex(sync.SyncError, "at once"):
+            self.run_sync(FakeApi(*many))
+        self.assertEqual(self.github.writes, [])
+
+        self.run_sync(FakeApi(*many), allow_bulk_hide=True)
+        self.assertEqual(sum(w[0] == "delete_asset" for w in self.github.writes), 6)
+
+    def test_dry_run_removes_nothing(self):
+        self.run_sync(FakeApi(with_linux(R100)))
+        self.github.writes.clear()
+
+        self.run_sync(FakeApi(R100), dry_run=True)
+
+        self.assertEqual(self.github.writes, [])
+
+    def test_a_release_for_linux_alone_is_not_copied(self):
+        alone = with_linux(release("2.0.0+40", "2026-12-03T10:00:00Z"), folder="")
+        alone["artifacts"] = [a for a in alone["artifacts"] if a["platform"] == "linux"]
+
+        self.run_sync(FakeApi(R100, alone))
+
+        self.assertEqual(self.github.published(), ["v1.0.0"])
+        self.assertEqual(self.github.names("v1.0.0")[0], "Diffgrove_1.0.0-10_aarch64.dmg")
+
+    def test_a_published_appimage_that_differs_stops_the_run(self):
+        self.run_sync(FakeApi(with_linux(R100)))
+        self.github.asset("v1.0.0", ".AppImage")["digest"] = "sha256:" + "f" * 64
+        self.github.writes.clear()
+
+        with self.assertRaisesRegex(sync.SyncError, "differs from the API"):
+            self.run_sync(FakeApi(with_linux(R100)))
+
+        self.assertEqual(self.github.writes, [])
+
+    def test_wrong_appimage_publishes_nothing(self):
+        self.downloads.broken_appimage = True
+
+        with self.assertRaisesRegex(sync.SyncError, "AppImage: the SHA-256"):
+            self.run_sync(FakeApi(with_linux(R100)))
+
+        self.assertEqual(self.github.writes, [])
+
+    def test_unexpected_appimage_metadata_is_refused(self):
+        good = with_linux(R100)["artifacts"][2]["url"]
+        for field, value in (
+            ("url", "https://example.com/Diffgrove_1.0.0-10_aarch64.AppImage"),
+            ("url", good.replace("-linux-arm64/", "-linux-x86_64/")),
+            ("url", good.replace("1.0.0-10-linux", "1.1.0-20-linux")),
+            ("size", 0),
+            ("sha256", "A" * 64),
+            ("signature", None),
+            ("signature", "not base64!"),
+            ("min_os", "2.x"),
+        ):
+            with self.subTest(field=field, value=value):
+                bad = with_linux(R100)
+                bad["artifacts"][2][field] = value
+
+                with self.assertRaises(sync.SyncError):
+                    self.run_sync(FakeApi(bad))
+
+                self.assertEqual(self.github.writes, [])
+
+
+class OpenSourceLineTest(SyncTestCase):
+    """The line about the open source parts, and how releases published before it get it."""
+
+    def setUp(self):
+        super().setUp()
+        self.many = [release(f"1.{n}.0+{n}", f"2026-11-{n:02}T10:00:00Z") for n in range(1, 26)]
+
+    def publish_without_the_line(self):
+        self.run_sync(FakeApi(*self.many))
+        for row in self.github.releases:
+            row["body"] = row["body"].removesuffix("\n\n" + OPEN_SOURCE_LINE)
+        self.github.writes.clear()
+        self.downloads.urls.clear()
+
+    def with_the_line(self):
+        return [r["tag_name"] for r in self.github.releases if r["body"].endswith(OPEN_SOURCE_LINE)]
+
+    def test_a_new_release_ends_with_the_line(self):
+        for item in (R100, with_linux(R110)):
+            self.github = FakeGitHub()
+            self.run_sync(FakeApi(item))
+
+            self.assertTrue(self.github.releases[0]["body"].endswith("\n\n" + OPEN_SOURCE_LINE))
+
+    def test_older_releases_get_it_a_few_per_run_newest_first_and_no_file_is_touched(self):
+        self.publish_without_the_line()
+        files = [copy.deepcopy(r["assets"]) for r in self.github.releases]
+        api = FakeApi(*self.many)
+
+        for done in (10, 20, 25):
+            self.run_sync(api)
+            self.assertEqual(sorted(self.with_the_line()),
+                             sorted(f"v1.{n}.0" for n in range(26 - done, 26)))
+
+        self.assertEqual({w[0] for w in self.github.writes}, {"update"})
+        self.assertEqual(self.downloads.urls, [])
+        self.assertEqual([r["assets"] for r in self.github.releases], files)
+        self.github.writes.clear()
+        self.run_sync(api)
+        self.assertEqual(self.github.writes, [])
+
+    def test_the_run_says_how_many_texts_wait(self):
+        self.publish_without_the_line()
+        lines = []
+
+        sync.sync(FakeApi(*self.many), self.github, self.downloads, log=lines.append)
+
+        self.assertIn("15 texts wait for the next runs", lines[-1])
+
+    def test_a_release_that_gets_files_gets_its_text_in_the_same_run(self):
+        self.publish_without_the_line()
+        oldest = self.many[0]
+
+        self.run_sync(FakeApi(with_linux(oldest), *self.many[1:]))
+
+        self.assertIn("**Linux beta:**", self.github.by_tag("v1.1.0")["body"])
+        self.assertEqual(len(self.with_the_line()), 11)
+
+
 class TransportTest(unittest.TestCase):
     """The two adapters that talk to the outside, with the outside replaced."""
 
@@ -730,7 +1040,7 @@ class TransportTest(unittest.TestCase):
     def test_every_file_is_uploaded_with_its_content_type(self):
         done = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
         with mock.patch.object(sync.subprocess, "run", return_value=done) as run:
-            for name in ("a.dmg", "a.app.tar.gz", "latest.json"):
+            for name in ("a.dmg", "a.app.tar.gz", "latest.json", "a.AppImage", "a.AppImage.sig"):
                 sync.GitHub("o/r").upload_asset(1, "/tmp/" + name, name)
 
         headers = [call.args[0][call.args[0].index("--header") + 1] for call in run.call_args_list]
@@ -738,6 +1048,8 @@ class TransportTest(unittest.TestCase):
             "Content-Type: application/x-apple-diskimage",
             "Content-Type: application/gzip",
             "Content-Type: application/json",
+            "Content-Type: application/octet-stream",
+            "Content-Type: text/plain",
         ])
 
 

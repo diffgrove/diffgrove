@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Mirror the stable Diffgrove releases of the public release API to GitHub Releases.
 
-The API is the source of truth. A release it offers is published here with its installer, the archive
-the app updates itself from, the update manifest (latest.json) and the notes; a release it no longer
-offers is turned back into a draft, which hides it. Everything that comes from the API is treated as
+The API is the source of truth. A release it offers for the Mac is published here with its installer,
+the archive the app updates itself from, the update manifest (latest.json) and the notes, and with the
+AppImage for Linux on ARM and its signature once the API offers them for that version. A release the
+API no longer offers is turned back into a draft, which hides it; when only Linux is taken back, only
+its two files are removed. Everything that comes from the API is treated as
 untrusted input: strict patterns for what becomes a name or an address, every file checked by size
 and SHA-256 before anything is published, and the notes only ever sent as JSON data. Running it again
 changes nothing. See docs/release-sync.md.
@@ -26,8 +28,13 @@ import urllib.request
 API_BASE = "https://api.diffgrove.dev"
 DOWNLOAD_BASE = "https://diffgrove.dev/releases/"
 USER_AGENT = "release-sync/1.0"
-# Hiding more than this many releases in one run needs --allow-bulk-hide.
+# Hiding more than this many releases, or removing the Linux files of more, needs --allow-bulk-hide.
 MAX_HIDE = 2
+# A change of the text every release has reaches old releases a few per run.
+MAX_REWRITES = 10
+# The app includes programs under the GPL and the LGPL: every release says where their sources are.
+OPEN_SOURCE = ("Diffgrove includes open source software. Licenses and source code of those parts: "
+               "https://diffgrove.dev/open-source")
 MAX_SIZE = 1_000_000_000
 MAX_NOTES = 60_000
 
@@ -44,6 +51,8 @@ CONTENT_TYPES = {
     ".dmg": "application/x-apple-diskimage",
     ".tar.gz": "application/gzip",
     ".json": "application/json",
+    ".AppImage": "application/octet-stream",
+    ".sig": "text/plain",
 }
 # The first line of every release this script owns. Releases without it are never touched.
 MARKER = re.compile(r"<!-- release ([0-9.]+\+[0-9]+) -->")
@@ -68,27 +77,36 @@ class Release:
             if not isinstance(notes, str) or len(notes) > MAX_NOTES:
                 raise SyncError(f"{version}: notes are missing or too long")
             self.notes = notes
-            self.installer = self._artifact(item["artifacts"], "installer", "dmg")
-            self.updater = self._artifact(item["artifacts"], "updater", "app.tar.gz")
+            stem = f"Diffgrove_{self.number}-{self.build}_aarch64"
+            folder = f"{self.number}-{self.build}"
+            self.installer = self._artifact(
+                item["artifacts"], "macos", "installer", f"{stem}.dmg", [folder])
+            self.updater = self._artifact(
+                item["artifacts"], "macos", "updater", f"{stem}.app.tar.gz", [folder])
+            # A release for Linux alone is not copied, so its files are not looked at. Linux that
+            # joined the release later is in its own folder, Linux published with it is not.
+            self.linux_names = [f"{stem}.AppImage", f"{stem}.AppImage.sig"]
+            self.linux = None if self.installer is None else self._artifact(
+                item["artifacts"], "linux", "installer", self.linux_names[0],
+                [f"{folder}-linux-arm64", folder])
             self.files = self._files()
         except (KeyError, TypeError, ValueError) as problem:
             raise SyncError(f"malformed release in the API answer: {problem!r}") from problem
 
-    def _artifact(self, artifacts, kind, ending):
-        """The Mac artifact of one kind, checked, or None when the release has none."""
+    def _artifact(self, artifacts, platform, kind, name, folders):
+        """The ARM artifact of one system and kind, checked, or None when the release has none."""
         found = [
             a for a in artifacts
-            if (a["platform"], a["arch"], a["kind"]) == ("macos", "arm64", kind)
+            if (a["platform"], a["arch"], a["kind"]) == (platform, "arm64", kind)
         ]
         if not found:
             return None
         if len(found) > 1:
             raise SyncError(f"{self.version}: more than one {kind}")
         artifact = found[0]
-        name = f"Diffgrove_{self.number}-{self.build}_aarch64.{ending}"
-        url = f"{DOWNLOAD_BASE}{self.number}-{self.build}/{name}"
+        url = artifact["url"]
         size, digest, min_os = artifact["size"], artifact["sha256"], artifact["min_os"]
-        if artifact["url"] != url:
+        if url not in [f"{DOWNLOAD_BASE}{folder}/{name}" for folder in folders]:
             raise SyncError(f"{self.version}: unexpected download address {artifact['url']!r}")
         if type(size) is not int or not 0 < size <= MAX_SIZE:
             raise SyncError(f"{self.version}: unexpected {kind} size {size!r}")
@@ -97,7 +115,7 @@ class Release:
         if not isinstance(min_os, str) or not OS_VERSION.fullmatch(min_os):
             raise SyncError(f"{self.version}: unexpected minimum system")
         checked = {"name": name, "url": url, "size": size, "sha256": digest, "min_os": min_os}
-        if kind == "updater":
+        if kind == "updater" or platform == "linux":
             signature = artifact["signature"]
             if (not isinstance(signature, str) or len(signature) > MAX_SIGNATURE
                     or not SIGNATURE.fullmatch(signature)):
@@ -108,15 +126,25 @@ class Release:
     def _files(self):
         """What the release on GitHub has to hold, in upload order: the manifest comes last, so that
         it never names an archive that is not there yet. A release without a Mac installer is not
-        copied, one without an updater archive gets the installer alone."""
+        copied, one without an updater archive gets no manifest, one without Linux no AppImage."""
         if self.installer is None:
             return []
-        if self.updater is None:
-            return [self.installer]
-        data = self._manifest()
-        manifest = {"name": MANIFEST, "size": len(data),
-                    "sha256": hashlib.sha256(data).hexdigest(), "data": data}
-        return [self.installer, self.updater, manifest]
+        files = [self.installer]
+        if self.updater is not None:
+            files.append(self.updater)
+        if self.linux is not None:
+            # The signature file holds the signature the API gives: the app of Linux checks it.
+            signature = self.linux["signature"].encode("ascii")
+            files += [self.linux, self._written(self.linux_names[1], signature)]
+        if self.updater is not None:
+            files.append(self._written(MANIFEST, self._manifest()))
+        return files
+
+    @staticmethod
+    def _written(name, data):
+        """A file this script writes itself, not one it downloads."""
+        return {"name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                "data": data}
 
     def _manifest(self):
         """latest.json with the content of the server's manifest: the addresses stay the server's,
@@ -152,21 +180,37 @@ def title(release):
 
 
 def body(release):
-    installer = release.installer
+    installer, linux = release.installer, release.linux
     system = installer["min_os"].removesuffix(".0")
     day = f"{release.date.day} {release.date.strftime('%B %Y')}"
+    head = (f"Released {day} · version {release.number} (build {release.build}) · "
+            f"macOS {system} or later, Apple silicon")
+    if linux is None:
+        download = [
+            f"**Download:** `{installer['name']}` below.",
+            f"**SHA-256:** `{installer['sha256']}`",
+        ]
+    else:
+        head += f" · Linux beta on ARM64, glibc {linux['min_os']} or later"
+        download = [
+            f"**macOS:** `{installer['name']}` below.",
+            f"**SHA-256:** `{installer['sha256']}`",
+            "",
+            f"**Linux beta:** `{linux['name']}` below, its signature in `{release.linux_names[1]}`.",
+            f"**SHA-256:** `{linux['sha256']}`",
+        ]
     return "\n".join([
         f"<!-- release {release.version} -->",
-        f"Released {day} · version {release.number} (build {release.build}) · "
-        f"macOS {system} or later, Apple silicon",
+        head,
         "",
         neutralize(release.notes).strip(),
         "",
         "---",
-        f"**Download:** `{installer['name']}` below.",
-        f"**SHA-256:** `{installer['sha256']}`",
+        *download,
         "",
         "The \"Source code\" archives that GitHub adds to every release do not contain the app.",
+        "",
+        OPEN_SOURCE,
     ])
 
 
@@ -285,6 +329,27 @@ def check_live_manifest(api, release):
                         "manifest: nothing is published")
 
 
+def linux_taken_back(api, releases, owned, allow_bulk_hide):
+    """The releases on GitHub that still hold files of Linux the API no longer offers, each with
+    those files. As for hiding, the API has to say so twice, and not for too many at once."""
+    found = []
+    for release in releases:
+        row = owned.get(release.version)
+        if row and release.installer and release.linux is None:
+            assets = [a for name in release.linux_names if (a := find_asset(row, name))]
+            if assets:
+                found.append((release, row, assets))
+    if len(found) > MAX_HIDE and not allow_bulk_hide:
+        versions = ", ".join(release.version for release, _, _ in found)
+        raise SyncError(f"Linux files of {len(found)} releases would be removed at once: {versions}")
+    for release, _, _ in found:
+        status, item = api.get_json("/v1/releases/" + urllib.parse.quote(release.version, safe=""))
+        if status != 200 or Release(item).linux is not None:
+            raise SyncError(f"{release.version}: the list has no Linux file, the release itself "
+                            f"answers {status} and does not agree: nothing is removed")
+    return found
+
+
 def free_tag(github, taken, release):
     """v1.2.3, or v1.2.3+45 when another build of 1.2.3 already holds it."""
     for tag in (f"v{release.number}", f"v{release.version}"):
@@ -311,6 +376,18 @@ def sync(api, github, download, *, log=print, dry_run=False, allow_bulk_hide=Fal
         log(f"hide {version}: the API no longer offers it")
         if not dry_run:
             github.update_release(owned[version]["id"], draft=True)
+
+    for release, row, assets in linux_taken_back(api, releases, owned, allow_bulk_hide):
+        log(f"remove {', '.join(a['name'] for a in assets)} from {release.version}: "
+            "the API no longer offers Linux")
+        if dry_run:
+            continue
+        for asset in assets:
+            github.delete_asset(asset["id"])
+        row["assets"] = [a for a in row["assets"] if a not in assets]
+        # The text goes with the files, so a failure further down cannot leave it behind.
+        row["name"], row["body"] = title(release), body(release)
+        github.update_release(row["id"], name=row["name"], body=row["body"])
 
     # A published file is never replaced: a difference means somebody has to look.
     for release in releases:
@@ -379,12 +456,20 @@ def sync(api, github, download, *, log=print, dry_run=False, allow_bulk_hide=Fal
                     make_latest="true" if release.version == latest.version else "false",
                 )
 
-    for release in releases:
+    # Newest first. A release that got files in this run gets its text too, whatever the limit.
+    completed = {r.version for r in pending} - going_public
+    rewritten = waiting = 0
+    for release in sorted(releases, key=lambda r: r.order, reverse=True):
         row = owned.get(release.version)
         if not row or not release.installer or release.version in going_public:
             continue
         wanted = {"name": title(release), "body": body(release)}
         if wanted["name"] != row["name"] or wanted["body"] != row["body"].replace("\r\n", "\n"):
+            if release.version not in completed:
+                if rewritten == MAX_REWRITES:
+                    waiting += 1
+                    continue
+                rewritten += 1
             log(f"update the notes of {release.version}")
             if not dry_run:
                 github.update_release(row["id"], **wanted)
@@ -398,6 +483,7 @@ def sync(api, github, download, *, log=print, dry_run=False, allow_bulk_hide=Fal
             github.update_release(newest["id"], make_latest="true")
     log(f"done: {len(releases)} offered, {len(going_public)} published, "
         f"{len(pending) - len(going_public)} completed, {len(withdrawn)} hidden"
+        + (f", {waiting} texts wait for the next runs" if waiting else "")
         + (" (dry run, nothing written)" if dry_run else ""))
 
 
@@ -449,7 +535,7 @@ class GitHub:
     # The only file behind a release tag, so that the "Source code" archives explain themselves.
     NOTE = (
         "# Diffgrove\n\nThe source code of the app is not public, and this archive does not contain it.\n"
-        "Download the app (the .dmg file) from the release page.\n"
+        "Download the app from the release page: the .dmg file for macOS, the .AppImage file for Linux.\n"
     )
     AUTHOR = {"name": "Diffgrove", "email": "support@diffgrove.dev"}
 
@@ -539,7 +625,7 @@ def main(arguments=None):
     parser.add_argument("--dry-run", action="store_true",
                         help="read and verify, write nothing; without --repo GitHub counts as empty")
     parser.add_argument("--allow-bulk-hide", action="store_true",
-                        help=f"allow hiding more than {MAX_HIDE} releases in one run")
+                        help=f"allow hiding, or removing Linux from, more than {MAX_HIDE} releases")
     options = parser.parse_args(arguments)
     if not options.repo and not options.dry_run:
         parser.error("--repo is required unless --dry-run")

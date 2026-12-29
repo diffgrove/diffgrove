@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       allow_bulk_hide:
-        description: Allow hiding more than two releases in one run
+        description: Allow hiding, or removing Linux from, more than two releases in one run
         type: boolean
         default: false
   # Every hour, off the full hour, where GitHub delays scheduled runs the most.
