@@ -2,8 +2,10 @@
 """Check from outside what anybody gets from the newest release on GitHub.
 
 The expected files come from the signed release.json of the release, not from the server: give the
-one of the Mac, and the one of Linux when Linux joined the release. Without it the release must hold
-no file of Linux, which is what it looks like before Linux joins and after Linux is withdrawn.
+one of the Mac, and one for each Linux build that joined the release. Without it the release must hold
+no file of that build, which is what it looks like before it joins and after it is withdrawn. The
+release API is asked one thing only: a build for x86-64 it offers without its release.json given is
+a failure.
 Reads only, without any credential. See docs/release-sync.md.
 """
 
@@ -11,6 +13,7 @@ import argparse
 import hashlib
 import json
 import sys
+import urllib.parse
 
 import sync_releases as sync
 
@@ -26,35 +29,50 @@ def expected(releases):
     if len(versions) != 1:
         raise ValueError(f"the release files are of two versions: {', '.join(versions)}")
     found = {
-        (a["platform"], a["kind"]): a
-        for release in releases for a in release["artifacts"] if a["arch"] == "arm64"
+        (a["platform"], a["arch"], a["kind"]): a
+        for release in releases for a in release["artifacts"]
     }
-    if ("macos", "installer") not in found:
+    if ("macos", "arm64", "installer") not in found:
         raise ValueError("no .dmg: the release file of the Mac is missing")
-    wanted = [found["macos", "installer"], found["macos", "updater"]]
-    linux = found.get(("linux", "installer"))
-    wanted += [linux] if linux else []
+    wanted = [found["macos", "arm64", "installer"], found["macos", "arm64", "updater"]]
+    linux = [found["linux", arch, "installer"] for arch, _, _ in sync.LINUX
+             if ("linux", arch, "installer") in found]
+    wanted += linux
     files = {a["path"].rsplit("/", 1)[1]: a for a in wanted}
-    return versions[0], files, found["macos", "updater"]["signature"], linux
+    return versions[0], files, found["macos", "arm64", "updater"]["signature"], linux
+
+
+def offers_x86(fetch, version):
+    """Whether the release API offers a build of Linux for x86-64 in this version right now."""
+    item = json.loads(fetch(f"{sync.API_BASE}/v1/releases/{urllib.parse.quote(version, safe='')}"))
+    return any((a["platform"], a["arch"], a["kind"]) == ("linux", "x86_64", "installer")
+               for a in item["artifacts"])
 
 
 def check(fetch, repository, releases):
     """Every check as (passed, what it says)."""
     version, files, mac_signature, linux = expected(releases)
-    signature_file = f"{linux['path'].rsplit('/', 1)[1]}.sig" if linux else None
-    names = sorted([*files, "latest.json", *([signature_file] if signature_file else [])])
+    given = any((a["platform"], a["arch"], a["kind"]) == ("linux", "x86_64", "installer")
+                for release in releases for a in release["artifacts"])
+    appimages = [a["path"].rsplit("/", 1)[1] for a in linux]
+    signatures = {f"{name}.sig": a["signature"] for name, a in zip(appimages, linux)}
+    names = sorted([*files, "latest.json", *signatures])
     results = []
 
     def say(passed, text):
         results.append((bool(passed), text))
 
     row = json.loads(fetch(f"https://api.github.com/repos/{repository}/releases/latest"))
+    # The server is only asked the other way round: a build it offers must not go unchecked.
+    if not given and offers_x86(fetch, version):
+        say(False, "the API offers Linux for x86-64: give its release.json too")
     say(sync.marked_version(row) == version,
         f"the latest release is {version}: tag {row['tag_name']}")
     say(not row["draft"] and not row["prerelease"], "it is public, no draft, no prerelease")
     held = sorted(asset["name"] for asset in row["assets"])
     say(held == names, f"it holds exactly these files: {' '.join(names)} (holds: {' '.join(held)})")
-    say(("**Linux beta:**" in row["body"]) == bool(linux),
+    say(("**Linux beta" in row["body"]) == bool(linux)
+        and (len(linux) < 2 or all(name in row["body"] for name in appimages)),
         f"its text {'names' if linux else 'does not name'} the Linux download")
 
     download = f"https://github.com/{repository}/releases/latest/download/"
@@ -67,8 +85,8 @@ def check(fetch, repository, releases):
         if name in files:
             say(hashlib.sha256(data).hexdigest() == files[name]["sha256"],
                 f"{name} has the SHA-256 of the release")
-        elif name == signature_file:
-            say(data == linux["signature"].encode("ascii"), f"{name} is the signature of the release")
+        elif name in signatures:
+            say(data == signatures[name].encode("ascii"), f"{name} is the signature of the release")
         else:
             manifest = json.loads(data)
             say(manifest["version"] == version

@@ -16,8 +16,8 @@ REPOSITORY = "https://api.github.com/repos/diffgrove/diffgrove/releases/latest"
 DOWNLOAD = "https://github.com/diffgrove/diffgrove/releases/latest/download/"
 
 
-def artifact(platform, kind, name, data, signature=None):
-    return {"platform": platform, "arch": "arm64", "kind": kind, "path": "releases/x/" + name,
+def artifact(platform, kind, name, data, signature=None, arch="arm64"):
+    return {"platform": platform, "arch": arch, "kind": kind, "path": "releases/x/" + name,
             "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "signature": signature}
 
 
@@ -30,6 +30,22 @@ LINUX = {"version": "1.0.0+10", "part": "linux-arm64", "artifacts": [
     artifact("linux", "updater", STEM + ".update.AppImage", APPIMAGE, "dXBkYXRl"),
     artifact("linux", "installer", STEM + ".AppImage", APPIMAGE, "bGludXg="),
 ]}
+
+
+X86 = "Diffgrove_1.0.0-10_x86_64.AppImage"
+LINUX_X86 = {"version": "1.0.0+10", "part": "linux-x86_64", "artifacts": [
+    artifact("linux", "installer", X86, b"x86 appimage", "eDg2", arch="x86_64"),
+]}
+
+
+def github_with_both():
+    github = GitHub()
+    github.files[X86] = b"x86 appimage"
+    github.files[X86 + ".sig"] = b"eDg2"
+    github.row["body"] = f"<!-- release 1.0.0+10 -->\n**Linux beta, ARM64:** {STEM}.AppImage\n" \
+                         f"**Linux beta, x86-64:** {X86}"
+    github.api_offers = ["x86_64"]
+    return github
 
 
 class GitHub:
@@ -51,8 +67,13 @@ class GitHub:
                     "body": "<!-- release 1.0.0+10 -->\ntext"
                     + ("\n**Linux beta:**" if linux else "")}
         self.extra = []
+        self.api_offers = []  # architectures of Linux the release API offers beside ARM64
 
     def __call__(self, url):
+        if url.startswith("https://api.diffgrove.dev/v1/releases/"):
+            return json.dumps({"artifacts": [
+                artifact("linux", "installer", "x", b"x", arch=arch) for arch in self.api_offers
+            ]}).encode()
         if url == REPOSITORY:
             names = list(self.files) + self.extra
             return json.dumps(dict(self.row, assets=[{"name": n} for n in names])).encode()
@@ -72,6 +93,37 @@ class CheckTest(unittest.TestCase):
 
     def test_a_release_with_linux_passes(self):
         self.assertEqual(failures(GitHub(), MAC, LINUX), [])
+
+    def test_a_release_with_both_linux_builds_passes(self):
+        self.assertEqual(failures(github_with_both(), MAC, LINUX, LINUX_X86), [])
+
+    def test_missing_x86_files_or_text_fail(self):
+        behind = GitHub()
+        behind.api_offers = ["x86_64"]
+        self.assertTrue(failures(behind, MAC, LINUX, LINUX_X86))
+        github = github_with_both()
+        github.row["body"] = "<!-- release 1.0.0+10 -->\n**Linux beta:**"
+
+        self.assertTrue(failures(github, MAC, LINUX, LINUX_X86))
+
+    def test_missing_x86_files_fail_even_while_the_api_does_not_offer_them(self):
+        self.assertTrue(failures(GitHub(), MAC, LINUX, LINUX_X86))
+
+    def test_x86_files_are_checked_whatever_the_api_says(self):
+        github = github_with_both()
+        github.api_offers = []
+
+        self.assertEqual(failures(github, MAC, LINUX, LINUX_X86), [])
+        github.files[X86] = b"other"
+        self.assertTrue(failures(github, MAC, LINUX, LINUX_X86))
+
+    def test_x86_offered_by_the_api_without_its_release_file_fails(self):
+        github = GitHub()
+        github.api_offers = ["x86_64"]
+
+        found = failures(github, MAC, LINUX)
+
+        self.assertTrue(any("give its release.json" in line for line in found), found)
 
     def test_missing_linux_files_fail(self):
         found = failures(GitHub(linux=False), MAC, LINUX)

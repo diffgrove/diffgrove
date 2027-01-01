@@ -11,10 +11,12 @@ The workflow **Sync releases** (`.github/workflows/sync-releases.yml`) reads the
 | `latest.json` | The update manifest of this release, with the same content as the server's. Its download address points at the server. |
 | `Diffgrove_X.Y.Z-B_aarch64.AppImage` | The Linux beta for ARM64, when the API offers it for this version. |
 | `Diffgrove_X.Y.Z-B_aarch64.AppImage.sig` | Its signature, written from the API. |
+| `Diffgrove_X.Y.Z-B_x86_64.AppImage` | The Linux beta for x86-64, when the API offers it for this version. |
+| `Diffgrove_X.Y.Z-B_x86_64.AppImage.sig` | Its signature, written from the API. |
 
 So `releases/latest/download/latest.json` is the manifest of the release marked "Latest". A release the API offers without an update archive gets the installer alone. The signature in `latest.json` is copied from the API; the app is what checks it.
 
-Linux usually joins a release later than the Mac: the next run adds its two files to the release that is there already, and the text then says which file is for which system. `latest.json` is for the Mac alone.
+Linux usually joins a release later than the Mac, ARM64 and x86-64 each on its own: the next run adds the two files of that build to the release that is there already, and the text then says which file is for which system. `latest.json` is for the Mac alone.
 
 Every text ends with a line that links the licenses and the source code of the open source parts of the app. When the text of releases that are already public has to change, a run rewrites at most 10 of them, the newest first, says how many wait, and leaves their files alone. A release that gets a file in that run gets its text at once.
 
@@ -40,11 +42,11 @@ Running it twice is safe: the second run changes nothing.
 
 ## Check a release from outside
 
-After a release, check what anybody gets. The expected files come from the signed `release.json` of the release, not from the server. Give the one of the Mac, and the one of Linux when Linux joined the release; without it the release must hold no Linux file, which is the check after a withdrawal of Linux.
+After a release, check what anybody gets. The expected files come from the signed `release.json` of the release, not from the server. Give the one of the Mac, and one for each Linux build that joined the release; the release must hold no file of a Linux build whose `release.json` is not given, which is the check after a withdrawal. The script asks the API one thing only: an x86-64 build it offers without its `release.json` given is a failure.
 
 ```sh
 python3 -B scripts/check_release.py path/to/mac/release.json
-python3 -B scripts/check_release.py path/to/mac/release.json path/to/linux/release.json
+python3 -B scripts/check_release.py path/to/mac/release.json path/to/linux-arm64/release.json path/to/linux-x86_64/release.json
 ```
 
 It downloads every file of the release without signing in. Exit status 0: all passed; 1: a check failed; 2: it could not check.
@@ -57,7 +59,7 @@ GitHub **turns a schedule off** in a public repository after 60 days without act
 
 ## Only Linux was withdrawn
 
-The release stays public with the Mac files. The next run removes the `.AppImage` and its `.sig` and takes Linux out of the text. As for hiding, it first asks the API for that one version, and it does not remove the files of more than two releases at once without **allow_bulk_hide**.
+The release stays public with the Mac files and the other Linux build. The next run removes the `.AppImage` and its `.sig` of the withdrawn build and takes it out of the text. As for hiding, it first asks the API for that one version, and it does not remove the files of more than two releases at once without **allow_bulk_hide**.
 
 To do it at once, wait two minutes after the withdrawal and run the workflow by hand. By hand on GitHub instead (never before those two minutes, a run would upload the files again):
 
@@ -65,6 +67,8 @@ To do it at once, wait two minutes after the withdrawal and run the workflow by 
 gh release delete-asset v1.2.3 Diffgrove_1.2.3-45_aarch64.AppImage --yes --repo diffgrove/diffgrove
 gh release delete-asset v1.2.3 Diffgrove_1.2.3-45_aarch64.AppImage.sig --yes --repo diffgrove/diffgrove
 ```
+
+For x86-64 the files end in `_x86_64.AppImage` and `_x86_64.AppImage.sig`.
 
 ## A release was withdrawn
 

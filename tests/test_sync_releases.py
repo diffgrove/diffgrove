@@ -67,18 +67,19 @@ def appimage(version):
     return ("appimage of " + version).encode()
 
 
-def with_linux(item, folder="-linux-arm64"):
-    """The same release with the files of Linux on ARM, joined to it later (folder "-linux-arm64")
-    or published with it (folder "")."""
+def with_linux(item, folder=None, arch="arm64"):
+    """The same release with the files of one Linux build, joined to it later (the default folder of
+    its architecture) or published with it (folder "")."""
     item = copy.deepcopy(item)
     version = item["version"]
     xyz, build = version.split("+")
-    stem = f"Diffgrove_{xyz}-{build}_aarch64"
-    data = appimage(version)
+    folder = f"-linux-{arch}" if folder is None else folder
+    stem = f"Diffgrove_{xyz}-{build}_{'aarch64' if arch == 'arm64' else arch}"
+    data = appimage(version) if arch == "arm64" else appimage(f"{version} {arch}")
     for kind, ending in (("installer", ".AppImage"), ("updater", ".update.AppImage")):
         item["artifacts"].append({
             "platform": "linux",
-            "arch": "arm64",
+            "arch": arch,
             "kind": kind,
             "url": f"https://diffgrove.dev/releases/{xyz}-{build}{folder}/{stem}{ending}",
             "sha256": hashlib.sha256(data).hexdigest(),
@@ -89,9 +90,9 @@ def with_linux(item, folder="-linux-arm64"):
     return item
 
 
-def linux_files(version):
+def linux_files(version, file_arch="aarch64"):
     xyz, build = version.split("+")
-    name = f"Diffgrove_{xyz}-{build}_aarch64.AppImage"
+    name = f"Diffgrove_{xyz}-{build}_{file_arch}.AppImage"
     return [name, name + ".sig"]
 
 
@@ -271,10 +272,12 @@ class Downloads:
 
     def __call__(self, url, target, limit):
         self.urls.append(url)
-        stem, ending = url.rsplit("/", 1)[1].split("_aarch64.")
+        name = url.rsplit("/", 1)[1]
+        stem, ending = name.split("_aarch64." if "_aarch64." in name else "_x86_64.")
         version = stem.removeprefix("Diffgrove_").replace("-", "+")
-        data = {"dmg": payload, "app.tar.gz": archive, "AppImage": appimage}[ending](version)
-        if version in self.broken:
+        data = {"dmg": payload, "app.tar.gz": archive, "AppImage": appimage}[ending](
+            f"{version} x86_64" if "_x86_64." in name else version)
+        if version.removesuffix(" x86_64") in self.broken:
             data = b"x" * len(data)
         if ending == "app.tar.gz":
             data = self.broken_archives.get(version, data)
@@ -967,6 +970,82 @@ class LinuxTest(SyncTestCase):
                     self.run_sync(FakeApi(bad))
 
                 self.assertEqual(self.github.writes, [])
+
+
+class TwoLinuxBuildsTest(SyncTestCase):
+    """ARM64 and x86-64 join a release one after the other, and each leaves alone."""
+
+    def test_both_builds_are_uploaded_before_the_manifest_and_named_in_the_text(self):
+        self.run_sync(FakeApi(with_linux(with_linux(R100), arch="x86_64")))
+
+        self.assertEqual(self.github.names("v1.0.0"), [
+            "Diffgrove_1.0.0-10_aarch64.dmg",
+            "Diffgrove_1.0.0-10_aarch64.app.tar.gz",
+            *linux_files("1.0.0+10"),
+            *linux_files("1.0.0+10", "x86_64"),
+            "latest.json",
+        ])
+        self.assertEqual(self.github.asset("v1.0.0", "x86_64.AppImage")["data"],
+                         appimage("1.0.0+10 x86_64"))
+        body = self.github.by_tag("v1.0.0")["body"]
+        self.assertIn("Linux beta on ARM64 and x86-64, glibc 2.38 or later", body)
+        self.assertIn("**Linux beta, ARM64:** `Diffgrove_1.0.0-10_aarch64.AppImage` below", body)
+        self.assertIn("**Linux beta, x86-64:** `Diffgrove_1.0.0-10_x86_64.AppImage` below", body)
+        x86_part = body[body.index("**Linux beta, x86-64:**"):]
+        self.assertIn(sync.X86_LIMITS, x86_part)
+        self.assertEqual(body.count(sync.X86_LIMITS), 1)
+
+    def test_the_limits_sentence_goes_with_x86_only(self):
+        self.run_sync(FakeApi(with_linux(R100), with_linux(R110, arch="x86_64")))
+
+        self.assertNotIn(sync.X86_LIMITS, self.github.by_tag("v1.0.0")["body"])
+        self.assertIn(sync.X86_LIMITS, self.github.by_tag("v1.1.0")["body"])
+
+    def test_x86_that_joins_later_adds_its_two_files_once(self):
+        self.run_sync(FakeApi(with_linux(R100)))
+        before = copy.deepcopy(self.github.by_tag("v1.0.0"))
+        self.github.writes.clear()
+        self.downloads.urls.clear()
+        api = FakeApi(with_linux(with_linux(R100), arch="x86_64"))
+
+        self.run_sync(api)
+
+        self.assertEqual(self.github.uploads(),
+                         [("v1.0.0", name) for name in linux_files("1.0.0+10", "x86_64")])
+        self.assertEqual([w[0] for w in self.github.writes], ["upload", "upload", "update"])
+        self.assertEqual(len(self.downloads.urls), 1)
+        after = self.github.by_tag("v1.0.0")
+        self.assertEqual(after["assets"][:len(before["assets"])], before["assets"])
+        digest = hashlib.sha256(appimage("1.0.0+10")).hexdigest()
+        self.assertIn(digest, before["body"])
+        self.assertIn(digest, after["body"])
+        self.assertIn(hashlib.sha256(appimage("1.0.0+10 x86_64")).hexdigest(), after["body"])
+        self.github.writes.clear()
+        self.run_sync(api)
+        self.assertEqual(self.github.writes, [])
+
+    def test_x86_taken_back_leaves_arm_and_its_text(self):
+        self.run_sync(FakeApi(with_linux(R100)))
+        arm_only = self.github.by_tag("v1.0.0")["body"]
+        self.run_sync(FakeApi(with_linux(with_linux(R100), arch="x86_64")))
+
+        self.run_sync(FakeApi(with_linux(R100)))
+
+        names = self.github.names("v1.0.0")
+        self.assertEqual([n for n in names if "AppImage" in n], linux_files("1.0.0+10"))
+        self.assertEqual(self.github.by_tag("v1.0.0")["body"], arm_only)
+
+    def test_x86_missing_from_the_list_but_still_served_is_not_removed(self):
+        both = with_linux(with_linux(R100), arch="x86_64")
+        self.run_sync(FakeApi(both))
+        self.github.writes.clear()
+        lying = FakeApi(both)
+        lying.list_without_linux = True
+
+        with self.assertRaisesRegex(sync.SyncError, "does not agree"):
+            self.run_sync(lying)
+
+        self.assertEqual(self.github.writes, [])
 
 
 class OpenSourceLineTest(SyncTestCase):

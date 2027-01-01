@@ -3,9 +3,9 @@
 
 The API is the source of truth. A release it offers for the Mac is published here with its installer,
 the archive the app updates itself from, the update manifest (latest.json) and the notes, and with the
-AppImage for Linux on ARM and its signature once the API offers them for that version. A release the
-API no longer offers is turned back into a draft, which hides it; when only Linux is taken back, only
-its two files are removed. Everything that comes from the API is treated as
+AppImages for Linux (ARM64, x86-64) and their signatures once the API offers them for that version. A
+release the API no longer offers is turned back into a draft, which hides it; when only a Linux build
+is taken back, only its two files are removed. Everything that comes from the API is treated as
 untrusted input: strict patterns for what becomes a name or an address, every file checked by size
 and SHA-256 before anything is published, and the notes only ever sent as JSON data. Running it again
 changes nothing. See docs/release-sync.md.
@@ -28,6 +28,10 @@ import urllib.request
 API_BASE = "https://api.diffgrove.dev"
 DOWNLOAD_BASE = "https://diffgrove.dev/releases/"
 USER_AGENT = "release-sync/1.0"
+# The Linux builds a release can have: the API's architecture, its name in file names, its name in text.
+LINUX = (("arm64", "aarch64", "ARM64"), ("x86_64", "x86_64", "x86-64"))
+# Added under the x86-64 file.
+X86_LIMITS = "The limits of the Linux beta in the notes above apply to this build too."
 # Hiding more than this many releases, or removing the Linux files of more, needs --allow-bulk-hide.
 MAX_HIDE = 2
 # A change of the text every release has reaches old releases a few per run.
@@ -85,19 +89,24 @@ class Release:
                 item["artifacts"], "macos", "updater", f"{stem}.app.tar.gz", [folder])
             # A release for Linux alone is not copied, so its files are not looked at. Linux that
             # joined the release later is in its own folder, Linux published with it is not.
-            self.linux_names = [f"{stem}.AppImage", f"{stem}.AppImage.sig"]
-            self.linux = None if self.installer is None else self._artifact(
-                item["artifacts"], "linux", "installer", self.linux_names[0],
-                [f"{folder}-linux-arm64", folder])
+            self.linux_names, self.linux = {}, {}
+            for arch, file_arch, _ in LINUX:
+                name = f"Diffgrove_{self.number}-{self.build}_{file_arch}.AppImage"
+                self.linux_names[arch] = [name, f"{name}.sig"]
+                if self.installer is not None:
+                    found = self._artifact(item["artifacts"], "linux", "installer", name,
+                                           [f"{folder}-linux-{arch}", folder], arch)
+                    if found:
+                        self.linux[arch] = found
             self.files = self._files()
         except (KeyError, TypeError, ValueError) as problem:
             raise SyncError(f"malformed release in the API answer: {problem!r}") from problem
 
-    def _artifact(self, artifacts, platform, kind, name, folders):
-        """The ARM artifact of one system and kind, checked, or None when the release has none."""
+    def _artifact(self, artifacts, platform, kind, name, folders, arch="arm64"):
+        """The artifact of one system, kind and architecture, checked, or None when there is none."""
         found = [
             a for a in artifacts
-            if (a["platform"], a["arch"], a["kind"]) == (platform, "arm64", kind)
+            if (a["platform"], a["arch"], a["kind"]) == (platform, arch, kind)
         ]
         if not found:
             return None
@@ -132,10 +141,10 @@ class Release:
         files = [self.installer]
         if self.updater is not None:
             files.append(self.updater)
-        if self.linux is not None:
+        for arch, linux in self.linux.items():
             # The signature file holds the signature the API gives: the app of Linux checks it.
-            signature = self.linux["signature"].encode("ascii")
-            files += [self.linux, self._written(self.linux_names[1], signature)]
+            signature = linux["signature"].encode("ascii")
+            files += [linux, self._written(self.linux_names[arch][1], signature)]
         if self.updater is not None:
             files.append(self._written(MANIFEST, self._manifest()))
         return files
@@ -185,20 +194,32 @@ def body(release):
     day = f"{release.date.day} {release.date.strftime('%B %Y')}"
     head = (f"Released {day} · version {release.number} (build {release.build}) · "
             f"macOS {system} or later, Apple silicon")
-    if linux is None:
+    if not linux:
         download = [
             f"**Download:** `{installer['name']}` below.",
             f"**SHA-256:** `{installer['sha256']}`",
         ]
     else:
-        head += f" · Linux beta on ARM64, glibc {linux['min_os']} or later"
+        words = {arch: word for arch, _, word in LINUX}
+        glibc = max((a["min_os"] for a in linux.values()),
+                    key=lambda v: tuple(int(part) for part in v.split(".")))
+        head += (f" · Linux beta on {' and '.join(words[arch] for arch in linux)}, "
+                 f"glibc {glibc} or later")
         download = [
             f"**macOS:** `{installer['name']}` below.",
             f"**SHA-256:** `{installer['sha256']}`",
-            "",
-            f"**Linux beta:** `{linux['name']}` below, its signature in `{release.linux_names[1]}`.",
-            f"**SHA-256:** `{linux['sha256']}`",
         ]
+        for arch, build in linux.items():
+            label = "Linux beta" if len(linux) == 1 else f"Linux beta, {words[arch]}"
+            download += [
+                "",
+                f"**{label}:** `{build['name']}` below, "
+                f"its signature in `{release.linux_names[arch][1]}`.",
+                f"**SHA-256:** `{build['sha256']}`",
+            ]
+            # The signed notes of a release may name ARM64 alone: say that their limits hold here.
+            if arch == "x86_64":
+                download.append(X86_LIMITS)
     return "\n".join([
         f"<!-- release {release.version} -->",
         head,
@@ -335,16 +356,19 @@ def linux_taken_back(api, releases, owned, allow_bulk_hide):
     found = []
     for release in releases:
         row = owned.get(release.version)
-        if row and release.installer and release.linux is None:
-            assets = [a for name in release.linux_names if (a := find_asset(row, name))]
+        if row and release.installer:
+            assets = [a for arch, names in release.linux_names.items() if arch not in release.linux
+                      for name in names if (a := find_asset(row, name))]
             if assets:
                 found.append((release, row, assets))
     if len(found) > MAX_HIDE and not allow_bulk_hide:
         versions = ", ".join(release.version for release, _, _ in found)
         raise SyncError(f"Linux files of {len(found)} releases would be removed at once: {versions}")
-    for release, _, _ in found:
+    for release, _, assets in found:
         status, item = api.get_json("/v1/releases/" + urllib.parse.quote(release.version, safe=""))
-        if status != 200 or Release(item).linux is not None:
+        removed = {asset["name"] for asset in assets}
+        if status != 200 or any(removed & set(release.linux_names[arch])
+                                for arch in Release(item).linux):
             raise SyncError(f"{release.version}: the list has no Linux file, the release itself "
                             f"answers {status} and does not agree: nothing is removed")
     return found
