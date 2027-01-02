@@ -52,7 +52,7 @@
 - macOS 26 or later
 - A Mac with Apple silicon
 
-Git comes with the app. For Linux there is a beta for Ubuntu 24.04 on ARM64 that does less than the Mac app; its file and its limits are in the [releases](https://github.com/diffgrove/diffgrove/releases) here. Linux on x86-64 and Windows are planned, without a date; support for Intel Macs is not promised. Details: [system requirements](https://diffgrove.dev/docs/system-requirements).
+Git comes with the app. For Linux there is a beta for Ubuntu 24.04 on ARM64 and x86-64 that does less than the Mac app; its files and its limits are in the [releases](https://github.com/diffgrove/diffgrove/releases) here. Windows is planned, without a date; support for Intel Macs is not promised. Details: [system requirements](https://diffgrove.dev/docs/system-requirements).
 
 ## Install
 
